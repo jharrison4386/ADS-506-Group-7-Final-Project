@@ -1,0 +1,878 @@
+---
+title: "ADS-506 Final Project"
+author: "Jacob Harrison, Guhan Shastri, Selin Karadag"
+format: pdf
+output:
+  pdf_document:
+    extra_dependencies: ["geometry"]
+geometry: margin=0.6in
+fontsize: 10pt
+---
+
+```{r, warning = FALSE}
+#| message: false
+library(tidyverse)
+library(fpp3)
+library(slider) #for rolling window functions
+library(gt)
+
+knitr::opts_chunk$set(
+  fig.width = 6.5,
+  fig.height = 2.4,    # short, wide plots
+  out.width = "100%",
+  fig.align = "center"
+)
+```
+
+# Read in Data
+
+```{r}
+holidays <- read_csv("data/holidays_events.csv")
+oil <- read_csv("data/oil.csv")
+stores <- read_csv("data/stores.csv")
+test <- read_csv("data/test.csv")
+train <- read_csv("data/train.csv")
+transactions <- read_csv("data/transactions.csv")
+```
+
+# Training Data Cleaning and Preparation
+
+```{r}
+# Count zeros in each column
+colSums(train == 0, na.rm = TRUE)
+
+# Count total zeros
+sum(train == 0, na.rm = TRUE)
+```
+
+```{r}
+head(train)
+
+train |>
+  filter(date == as.Date("2013-12-25"))
+```
+
+```{r}
+# See what dates if any are missing
+all_dates <- seq(
+  min(train$date),
+  max(train$date),
+  by = "day"
+)
+
+missing_dates <- setdiff(all_dates, unique(train$date))
+
+missing_dates
+```
+
+```{r}
+# Fill christmas dates with 0 for sales and promo, then drop the id column
+christmas_dates <- tibble(
+  date = as.Date(c(
+    "2013-12-25",
+    "2014-12-25",
+    "2015-12-25",
+    "2016-12-25"
+  ))
+)
+
+train <- train |>
+  tidyr::complete(
+    date = seq(min(date), max(date), by = "day"),
+    nesting(store_nbr, family),
+    fill = list(sales = 0, onpromotion = 0)
+  )
+
+train <- train |>
+  select(-id)
+```
+
+```{r}
+train |>
+  filter(date == as.Date("2013-12-25")) |>
+  head()
+```
+
+```{r}
+# NA count per column
+colSums(is.na(oil))
+
+# Total NA values
+sum(is.na(oil))
+```
+
+# Oil Price Data Preparation
+
+```{r}
+# sort by date
+oil <- oil |>
+  arrange(date)
+
+# interpolate missing values with linear interpolation for 42 missing values, and weekends which don't exist
+oil <- oil |>
+  arrange(date) |>
+  complete(
+    date = seq(min(date), max(date), by = "day")
+  ) |>
+  arrange(date) |>
+  mutate(
+    dcoilwtico = approx(
+      x = which(!is.na(dcoilwtico)),
+      y = dcoilwtico[!is.na(dcoilwtico)],
+      xout = seq_along(dcoilwtico)
+    )$y
+  )
+
+#backward ill the first date
+oil <- oil |>
+  tidyr::fill(dcoilwtico, .direction = "up")
+
+# make sure no missing values remain
+sum(is.na(oil$dcoilwtico))
+```
+
+```{r}
+# create oil price column in train
+train <- train |>
+  left_join(
+    oil |> 
+      select(date, oil_price = dcoilwtico),
+    by = "date"
+  )
+```
+
+```{r}
+# making sure the oil prices joined correctly
+sum(is.na(train$oil_price))
+```
+
+```{r}
+head(train)
+```
+
+# Holiday Data Preparation
+
+```{r}
+# exclude holidays that were transferred, exclude work day and event
+holidays <- holidays |>
+  mutate(date = as.Date(date)) |>
+  filter(
+    !coalesce(transferred, FALSE),
+    type %in% c("Holiday", "Additional", "Bridge", "Transfer")
+  )
+```
+
+```{r}
+store_holidays <- stores |>
+  select(store_nbr, city, state) |>
+  distinct() |>
+  tidyr::crossing(holidays) |>
+  filter(
+    locale == "National" |
+    (locale == "Regional" & locale_name == state) |
+    (locale == "Local" & locale_name == city)
+  ) |>
+  distinct(store_nbr, date) |>
+  mutate(is_holiday = 1L)
+```
+
+```{r}
+# add holiday flag to train
+train <- train |>
+  left_join(
+    store_holidays |> select(store_nbr, date, is_holiday),
+    by = c("store_nbr", "date")
+  ) |>
+  mutate(
+    is_holiday = replace_na(is_holiday, 0L)
+  )
+```
+
+```{r}
+head(train)
+```
+
+```{r}
+# check total holiday days
+train |>
+  count(is_holiday)
+
+# check holiday dates
+train |>
+  filter(is_holiday == 1) |>
+  distinct(date) |>
+  arrange(date)
+
+# any new missing values?
+sum(is.na(train$is_holiday))
+```
+
+# Store Data Preparation
+
+```{r}
+# add store data to training
+train <- train |>
+  left_join(stores, by = "store_nbr")
+```
+
+```{r}
+head(train)
+```
+
+```{r}
+# check for new missing values
+sum(is.na(train))
+```
+
+# Transaction Data Preparation
+
+```{r}
+tail(transactions)
+
+all_dates <- seq(
+  min(transactions$date),
+  max(transactions$date),
+  by = "day"
+)
+
+missing_dates <- setdiff(all_dates, unique(transactions$date))
+
+missing_dates
+```
+
+```{r}
+#check if all stores are missing dates listed
+transactions |>
+  filter(date %in% as.Date(c(
+    "2013-12-25", "2014-12-25", "2015-12-25",
+    "2016-01-01", "2016-01-03", "2016-12-25"
+  ))) |>
+  group_by(date) |>
+  summarise(
+    stores_reporting = n_distinct(store_nbr),
+    total_transactions = sum(transactions, na.rm = TRUE),
+    .groups = "drop"
+  )
+```
+
+```{r}
+# investigate total sales for missing transaction dates
+train |>
+  filter(date %in% as.Date(c(
+    "2013-12-25", "2014-12-25", "2015-12-25",
+    "2016-01-01", "2016-01-03", "2016-12-25"
+  ))) |>
+  group_by(date) |>
+  summarise(
+    total_sales = sum(sales, na.rm = TRUE),
+    .groups = "drop"
+  )
+```
+
+```{r}
+# sales by store in missing transaction dates
+train |>
+  filter(date %in% as.Date(c("2016-01-01", "2016-01-03"))) |>
+  group_by(date, store_nbr) |>
+  summarise(
+    total_sales = sum(sales, na.rm = TRUE),
+    .groups = "drop"
+  ) |>
+  arrange(date, store_nbr)
+```
+
+```{r}
+# fill christmas transaction days with 0, keep other dates missing
+train <- train |>
+  left_join(
+    transactions,
+    by = c("store_nbr", "date")
+  ) |>
+  mutate(
+    transactions = if_else(
+      month(date) == 12 & day(date) == 25,
+      0,
+      transactions
+    )
+  )
+```
+
+```{r}
+tail(train)
+sum(is.na(train))
+```
+
+```{r}
+train |>
+  filter(is.na(transactions)) |>
+  group_by(date) |>
+  summarise(
+    missing_rows = n(),
+    missing_stores = n_distinct(store_nbr),
+    .groups = "drop"
+  ) |>
+  arrange(desc(missing_rows))
+```
+
+```{r}
+# check missing stores rows and total sales on missing transactions
+train |>
+  filter(is.na(transactions)) |>
+  group_by(date) |>
+  summarise(
+    missing_stores = n_distinct(store_nbr),
+    missing_rows = n(),
+    total_sales = sum(sales, na.rm = TRUE),
+    .groups = "drop"
+  ) |>
+  arrange(desc(missing_stores), date)
+```
+
+```{r}
+# check number of stores that are missing a transaction record, there are 440 instances of 1 store missing a transaction record, 197 instances of 8 stores missing a record
+train |>
+  filter(is.na(transactions)) |>
+  group_by(date) |>
+  summarise(
+    missing_stores = n_distinct(store_nbr),
+    .groups = "drop"
+  ) |>
+  count(missing_stores)
+```
+
+```{r}
+# check if missing dates happen during a holiday
+train |>
+  filter(is.na(transactions)) |>
+  group_by(date, is_holiday) |>
+  summarise(
+    missing_stores = n_distinct(store_nbr),
+    missing_rows = n(),
+    .groups = "drop"
+  ) |>
+  count(is_holiday)
+```
+
+```{r}
+# how many stores have 0 sales on the missing transactions
+train |>
+  filter(is.na(transactions)) |>
+  group_by(date, store_nbr) |>
+  summarise(
+    total_sales = sum(sales, na.rm = TRUE),
+    .groups = "drop"
+  ) |>
+  group_by(total_sales == 0) |>
+  summarise(
+    store_dates = n(),
+    .groups = "drop"
+  )
+
+```
+
+```{r}
+# fill missing transactions with 0 sales with 0
+train <- train |>
+  group_by(date, store_nbr) |>
+  mutate(
+    total_store_sales = sum(sales, na.rm = TRUE),
+    transactions = if_else(
+      is.na(transactions) & total_store_sales == 0,
+      0,
+      transactions
+    )
+  ) |>
+  ungroup() |>
+  select(-total_store_sales)
+```
+
+```{r}
+head(train)
+```
+
+# Adding Fixed Data to Test Data
+
+```{r}
+# joining df to test data
+test <- test |>
+  # Add oil prices
+  left_join(
+    oil |> select(date, oil_price = dcoilwtico),
+    by = "date"
+  ) |>
+
+  # Add store-specific holidays
+  left_join(
+    store_holidays |> select(store_nbr, date, is_holiday),
+    by = c("store_nbr", "date")
+  ) |>
+  mutate(
+    is_holiday = replace_na(is_holiday, 0L)
+  ) |>
+
+  # Add transactions
+  left_join(
+    transactions,
+    by = c("store_nbr", "date")
+  ) |>
+  
+  # Add store info
+  left_join(
+    stores,
+    by = "store_nbr"
+  )
+```
+
+```{r}
+# transactions don't exist for test data
+tail(test)
+```
+
+```{r}
+# dropping transactions, dont want to have models learn sales based on transactions and not be able to use it for testing/forecasting. Transactions would be another target variable
+train <- train |>
+  select(-transactions)
+
+test <- test |>
+  select(-transactions)
+```
+
+```{r}
+# check if there are any unresolved missing values
+sum(is.na(train))
+sum(is.na(test))
+```
+
+```{r}
+# final columns and data types
+data.frame(
+  column = names(train),
+  data_type = sapply(train, \(x) class(x)[1])
+)
+```
+
+# Data transformations investigation
+
+```{r}
+# Check numeric distributions
+train |>
+  summarise(
+    across(
+      c(sales, onpromotion, oil_price),
+      list(
+        min = ~min(.x, na.rm = TRUE),
+        median = ~median(.x, na.rm = TRUE),
+        mean = ~mean(.x, na.rm = TRUE),
+        max = ~max(.x, na.rm = TRUE),
+        sd = ~sd(.x, na.rm = TRUE)
+      )
+    )
+  )
+```
+
+```{r}
+# Numeric histograms
+ggplot(train, aes(x = sales)) +
+  geom_histogram(bins = 50) +
+  labs(title = "Distribution of Sales", x = "Sales", y = "Frequency")
+
+ggplot(train, aes(x = onpromotion)) +
+  geom_histogram(bins = 50) +
+  labs(title = "Distribution of Promotions", x = "Promotions", y = "Frequency")
+
+ggplot(train, aes(x = oil_price)) +
+  geom_histogram(bins = 50) +
+  labs(title = "Distribution of Oil Prices", x = "Oil Price", y = "Frequency")
+```
+
+```{r}
+# sale distributions by product family
+ggplot(train, aes(x = sales)) +
+  geom_histogram(bins = 40) +
+  facet_wrap(~family, scales = "free_y") +
+  labs(
+    title = "Log-Transformed Sales by Product Family",
+    x = "Log(1 + Sales)",
+    y = "Frequency"
+  )
+```
+
+```{r}
+# Create log(sales)
+train <- train |>
+  mutate(log_sales = log1p(sales))
+
+# Create log(promotions)
+train <- train |>
+  mutate(log_promotions = log1p(onpromotion))
+
+test <- test |>
+  mutate(log_promotions = log1p(onpromotion))
+```
+
+```{r}
+#log sales product family histograms
+# sale distributions by product family
+ggplot(train, aes(x = log_sales)) +
+  geom_histogram(bins = 40) +
+  facet_wrap(~family, scales = "free_y") +
+  labs(
+    title = "Log-Transformed Sales by Product Family",
+    x = "Log(1 + Sales)",
+    y = "Frequency"
+  )
+```
+
+```{r}
+# Convert categorical to factor
+train <- train |>
+  mutate(
+    store_nbr = as.factor(store_nbr),
+    family = as.factor(family),
+    city = as.factor(city),
+    state = as.factor(state),
+    type = as.factor(type)
+  )
+
+test <- test |>
+  mutate(
+    store_nbr = as.factor(store_nbr),
+    family = as.factor(family),
+    city = as.factor(city),
+    state = as.factor(state),
+    type = as.factor(type)
+  )
+```
+
+```{r}
+# Extract Date features
+train <- train |>
+  mutate(
+    year = as.integer(format(date, "%Y")),
+    month = as.integer(format(date, "%m")),
+    day = as.integer(format(date, "%d")),
+    day_of_week = as.factor(weekdays(date))
+  )
+
+test <- test |>
+  mutate(
+    year = as.integer(format(date, "%Y")),
+    month = as.integer(format(date, "%m")),
+    day = as.integer(format(date, "%d")),
+    day_of_week = as.factor(weekdays(date))
+  )
+```
+
+# Time Series Investigation
+
+```{r}
+daily_sales <- train |>
+  group_by(date) |>
+  summarise(
+    total_sales = sum(sales),
+    .groups = "drop"
+  )
+```
+
+```{r}
+train |>
+  mutate(
+    day_of_week = weekdays(date)
+  ) |>
+  group_by(day_of_week) |>
+  summarise(
+    avg_sales = mean(sales),
+    median_sales = median(sales),
+    .groups = "drop"
+  ) |>
+  knitr::kable(digits = 2, caption = "Day of Week Sales Data")
+```
+
+```{r}
+ggplot(
+  train |> mutate(day_of_week = weekdays(date)),
+  aes(x = day_of_week, y = sales)
+) +
+  geom_boxplot() +
+  labs(
+    title = "Sales Distribution by Day of Week",
+    x = "Day of Week",
+    y = "Sales"
+  )
+```
+
+```{r}
+train |>
+  mutate(month = factor(
+    format(date, "%b"),
+    levels = month.abb
+  )) |>
+  group_by(month) |>
+  summarise(
+    avg_sales = mean(sales),
+    median_sales = median(sales),
+    .groups = "drop"
+  ) |>
+  knitr::kable(digits = 2, caption = "Monthly Sales Data")
+```
+
+```{r}
+ggplot(
+  train |> mutate(month = factor(
+    format(date, "%b"),
+    levels = month.abb
+  )),
+  aes(x = month, y = sales)
+) +
+  geom_boxplot() +
+  labs(
+    title = "Sales Distribution by Month",
+    x = "Month",
+    y = "Sales"
+  )
+```
+
+```{r}
+# yearly trends
+train |>
+  mutate(year = format(date, "%Y")) |>
+  group_by(year) |>
+  summarise(
+    total_sales = sum(sales),
+    avg_daily_sales = mean(sales),
+    .groups = "drop"
+  ) |>
+  knitr::kable(digits = 2, caption = "Yearly Sales Data")
+```
+
+```{r}
+ggplot(daily_sales, aes(x = date, y = total_sales)) +
+  geom_line() +
+  geom_smooth(method = "loess", se = FALSE) +
+  labs(
+    title = "Overall Sales Trend",
+    x = "Date",
+    y = "Daily Sales"
+  )
+```
+
+```{r}
+# Holiday Trends
+train |>
+  group_by(is_holiday) |>
+  summarise(
+    avg_sales = mean(sales),
+    median_sales = median(sales),
+    observations = n(),
+    .groups = "drop"
+  ) |>
+  knitr::kable(digits = 2, caption = "Holiday Sales Data")
+```
+
+```{r}
+# Build tsibble of total daily sales
+daily_ts <- train |>
+  group_by(date) |>
+  summarise(total_sales = sum(sales), .groups = "drop") |>
+  as_tsibble(index = date)
+
+# Check for gaps (should be none, since Christmas was filled)
+has_gaps(daily_ts)
+
+# Multiple seasonal periods: weekly and annual
+stl_fit <- daily_ts |>
+  model(
+    STL(log(total_sales + 1) ~ season(period = 7) + season(period = 365),
+        robust = TRUE)
+  )
+
+components(stl_fit) |> autoplot()
+```
+
+```{r}
+ggplot(
+  train,
+  aes(x = factor(is_holiday), y = sales)
+) +
+  geom_boxplot() +
+  labs(
+    title = "Sales on Holidays vs Non-Holidays",
+    x = "Holiday (0 = No, 1 = Yes)",
+    y = "Sales"
+  )
+```
+
+```{r}
+# product family sales, certain product families like dairy, produce, deli, eggs, frozen, grocery, and cleaning dominate
+ggplot(
+  train |>
+    group_by(date, family) |>
+    summarise(
+      total_sales = sum(sales),
+      .groups = "drop"
+    ),
+  aes(x = date, y = total_sales)
+) +
+  geom_line() +
+  facet_wrap(~family, scales = "free_y") +
+  labs(
+    title = "Sales Trends by Product Family",
+    x = "Date",
+    y = "Total Sales"
+  )
+```
+
+```{r}
+daily_totals <- train |>
+  group_by(date) |>
+  summarise(
+    daily_total = sum(sales, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+
+family_share <- train |>
+  left_join(daily_totals, by = "date") |>
+  group_by(family) |>
+  summarise(
+    avg_sales_pct = mean(
+      sales / daily_total * 100,
+      na.rm = TRUE
+    ),
+    .groups = "drop"
+  ) |>
+  arrange(desc(avg_sales_pct))
+
+family_share <- train |>
+  group_by(family) |>
+  summarise(total_sales = sum(sales, na.rm = TRUE)) |>
+  mutate(
+    sales_pct = round(total_sales / sum(total_sales) * 100, 2)
+  ) |>
+  arrange(desc(sales_pct))
+
+family_share
+```
+
+```{r}
+daily_ts <- train |>
+  group_by(date) |>
+  summarise(total_sales = sum(sales), .groups = "drop") |>
+  as_tsibble(index = date)
+
+# Check for gaps (should be none, since Christmas was filled)
+has_gaps(daily_ts)
+
+# Multiple seasonal periods: weekly and annual
+stl_fit <- daily_ts |>
+  model(
+    STL(log(total_sales + 1) ~ season(period = 7) + season(period = 365),
+        robust = TRUE)
+  )
+
+components(stl_fit) |> autoplot()
+```
+
+```{r}
+daily_ts |>
+  features(
+    log(total_sales + 1),
+    feat_stl,
+    .period = 7
+  )
+```
+
+```{r}
+daily_ts <- train |>
+  group_by(date) |>
+  summarise(total_sales = sum(sales), .groups = "drop") |>
+  mutate(
+    # treat Dec 25 and Jan 1 closures as missing
+    total_sales = if_else(
+      (month(date) == 12 & day(date) == 25) |
+      (month(date) == 1  & day(date) == 1),
+      NA_real_, total_sales
+    )
+  ) |>
+  as_tsibble(index = date)
+
+# Fit a model that tolerates NAs, then fill them with interpolate()
+daily_clean <- daily_ts |>
+  model(arima = ARIMA(log(total_sales) ~ pdq(d = 1) + PDQ(0, 0, 0))) |>
+  interpolate(daily_ts) |>
+  mutate(log_sales = log(total_sales))
+
+# weekly strength on the cleaned series
+daily_clean |> features(log_sales, feat_stl, .period = 7)
+
+# formal differencing tests
+daily_clean |> features(log_sales, unitroot_nsdiffs, .period = 7)
+daily_clean |> features(log_sales, unitroot_ndiffs)
+
+# visual check
+daily_clean |> gg_tsdisplay(log_sales, plot_type = "partial", lag_max = 28)
+daily_clean |> gg_tsdisplay(difference(log_sales, 7), plot_type = "partial", lag_max = 28)
+
+# STL, weekly only
+daily_clean |>
+  model(STL(log_sales ~ season(period = 7), robust = TRUE)) |>
+  components() |>
+  autoplot()
+```
+
+```{r}
+train |>
+  filter(sales > 0) |>
+  select(sales, log_sales) |>
+  pivot_longer(
+    cols = everything(),
+    names_to = "variable",
+    values_to = "value"
+  ) |>
+  ggplot(aes(x = value)) +
+  geom_histogram(bins = 50, fill = "steelblue", color = "white") +
+  facet_wrap(~variable, scales = "free") +
+  labs(
+    title = "Sales Distribution Before and After Log Transformation",
+    x = "Value",
+    y = "Frequency"
+  ) +
+  theme_minimal()
+```
+
+```{r}
+train |>
+  summarise(across(where(is.numeric), ~sum(. == 0, na.rm = TRUE))) |>
+  pivot_longer(
+    cols = everything(),
+    names_to = "column",
+    values_to = "zero_count"
+  ) |>
+  arrange(desc(zero_count))
+```
+
+# Train Test Validation Split
+
+```{r}
+# 15 Day Validation Set
+val_15_X <- train |>
+  filter(date < as.Date("2017-08-01")) |>
+  select(-sales, -log_sales)
+
+val_15_y <- train |>
+  filter(date >= as.Date("2017-08-01"),
+         date <= as.Date("2017-08-15")) |>
+  select(date, sales, log_sales)
+
+# 90 Day Validation Set
+val_90_X <- train |>
+  filter(date < as.Date("2017-05-17")) |>
+  select(-sales, -log_sales)
+
+val_90_y <- train |>
+  filter(date >= as.Date("2017-05-17"),
+         date <= as.Date("2017-08-15")) |>
+  select(date, sales, log_sales)
+```
+
+# Modeling
