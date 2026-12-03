@@ -854,6 +854,19 @@ train |>
 # Train Test Validation Split
 
 ```{r}
+# Set key to product family in train
+train <- train |>
+  as_tsibble(
+    index = date,
+    key = c(store_nbr, family)
+  )
+
+test <- test |>
+  as_tsibble(
+    index = date,
+    key = c(store_nbr, family)
+  )
+
 # 15 Day Validation Set
 val_15_X <- train |>
   filter(date < as.Date("2017-08-01")) |>
