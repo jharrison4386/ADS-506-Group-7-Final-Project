@@ -1368,3 +1368,58 @@ family_results |>
   )
 ```
 
+## Store and product combinations with the highest Prophet error
+
+```{r}
+# Find the five store-product family pairs with the highest Prophet RMSLE
+highest_error <- family_results |>
+  group_by(store_nbr, family) |>
+  summarise(
+    prophet_rmsle = rmsle(sales, prophet),
+    snaive_rmsle = rmsle(sales, snaive),
+    prophet_bias_pct = 100 * sum(prophet - sales) / sum(sales),
+    .groups = "drop"
+  ) |>
+  arrange(desc(prophet_rmsle), store_nbr, family) |>
+  slice_head(n = 5)
+
+highest_error |>
+  knitr::kable(
+    digits = 3,
+    col.names = c("Store", "Product family", "Prophet RMSLE",
+                  "Seasonal naïve RMSLE", "Prophet bias (%)"),
+    caption = "Five store–product family pairs with the highest Prophet error, August 1-15, 2017"
+  )
+```
+
+
+## Forecast performance on high-sales days
+
+```{r}
+# Define high-sales days relative to each store and product family
+family_results |>
+  group_by(store_nbr, family) |>
+  mutate(
+    high_sales_cutoff = quantile(sales, probs = 0.75),
+    sales_group = if_else(sales >= high_sales_cutoff,
+                          "High-sales days", "Other days")
+  ) |>
+  ungroup() |>
+  group_by(sales_group) |>
+  summarise(
+    store_days = n(),
+    snaive_rmsle = rmsle(sales, snaive),
+    prophet_rmsle = rmsle(sales, prophet),
+    snaive_bias_pct = 100 * sum(snaive - sales) / sum(sales),
+    prophet_bias_pct = 100 * sum(prophet - sales) / sum(sales),
+    .groups = "drop"
+  ) |>
+  knitr::kable(
+    digits = 3,
+    col.names = c("Sales group", "Store-days", "Seasonal naïve RMSLE",
+                  "Prophet RMSLE", "Seasonal naïve bias (%)",
+                  "Prophet bias (%)"),
+    caption = "Forecast accuracy and bias on high-sales days, August 1-15, 2017"
+  )
+```
+
