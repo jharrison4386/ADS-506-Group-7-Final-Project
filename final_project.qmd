@@ -9,7 +9,7 @@ geometry: margin=0.6in
 fontsize: 10pt
 ---
 
-```{r, warning = FALSE}
+```{r warning=FALSE}
 #| message: false
 library(tidyverse)
 library(fpp3)
@@ -493,7 +493,7 @@ ggplot(train, aes(x = sales)) +
   geom_histogram(bins = 40) +
   facet_wrap(~family, scales = "free_y") +
   labs(
-    title = "Log-Transformed Sales by Product Family",
+    title = "Sales by Product Family",
     x = "Log(1 + Sales)",
     y = "Frequency"
   )
@@ -851,6 +851,127 @@ train |>
     values_to = "zero_count"
   ) |>
   arrange(desc(zero_count))
+```
+```{r}
+# Average daily sales by product family
+family_summary <- train |>
+  group_by(family) |>
+  summarise(
+    avg_daily_sales = mean(sales),
+    median_daily_sales = median(sales),
+    sd_sales = sd(sales),
+    min_sales = min(sales),
+    max_sales = max(sales),
+    .groups = "drop"
+  ) |>
+  arrange(desc(avg_daily_sales))
+
+ggplot(family_summary,
+       aes(x = reorder(family, avg_daily_sales),
+           y = avg_daily_sales)) +
+  geom_col() +
+  coord_flip() +
+  labs(
+    title = "Average Daily Sales by Product Family",
+    x = "Product Family",
+    y = "Average Daily Sales"
+  )
+```
+```{r}
+# Sales variability (How consistent will sales be by product family)
+# Higher coefficient of variation means demand fluctuates more relative to average sales
+family_variability <- train |>
+  group_by(family) |>
+  summarise(
+    avg_sales = mean(sales),
+    sd_sales = sd(sales),
+    cv = sd_sales / avg_sales,
+    .groups = "drop"
+  ) |>
+  arrange(desc(cv))
+
+ggplot(family_variability,
+       aes(x = reorder(family, cv), y = cv)) +
+  geom_col() +
+  coord_flip() +
+  labs(
+    title = "Sales Variability by Product Family",
+    x = "Product Family",
+    y = "Coefficient of Variation"
+  )
+```
+```{r}
+# Weekly seasonality by product family
+family_weekday <- train |>
+  mutate(
+    day_of_week = factor(
+      weekdays(date),
+      levels = c(
+        "Monday", "Tuesday", "Wednesday",
+        "Thursday", "Friday", "Saturday", "Sunday"
+      )
+    )
+  ) |>
+  group_by(family, day_of_week) |>
+  summarise(
+    avg_sales = mean(sales),
+    .groups = "drop"
+  )
+
+ggplot(family_weekday,
+       aes(x = day_of_week, y = avg_sales)) +
+  geom_line(aes(group = family)) +
+  geom_point() +
+  facet_wrap(~family, scales = "free_y") +
+  labs(
+    title = "Weekly Sales Patterns by Product Family",
+    x = "Day of Week",
+    y = "Average Daily Sales"
+  )
+```
+```{r}
+# Yearly seasonality by product family
+family_monthly <- train |>
+  mutate(
+    month = factor(
+      month(date, label = TRUE),
+      levels = month.abb
+    )
+  ) |>
+  group_by(family, month) |>
+  summarise(
+    avg_sales = mean(sales),
+    .groups = "drop"
+  )
+
+ggplot(family_monthly,
+       aes(x = month, y = avg_sales, group = family)) +
+  geom_line() +
+  facet_wrap(~family, scales = "free_y") +
+  labs(
+    title = "Monthly Sales Patterns by Product Family",
+    x = "Month",
+    y = "Average Daily Sales"
+  )
+```
+```{r}
+# Product family sales across stores
+family_store <- train |>
+  group_by(family, store_nbr) |>
+  summarise(
+    avg_daily_sales = mean(sales),
+    .groups = "drop"
+  )
+
+ggplot(family_store,
+       aes(x = family, y = avg_daily_sales)) +
+  geom_boxplot() +
+  coord_flip() +
+  labs(
+    title = "Average Product-Family Sales Across Stores",
+    x = "Product Family",
+    y = "Average Daily Sales"
+  )
 ```
 
 # Train Test Validation Split
