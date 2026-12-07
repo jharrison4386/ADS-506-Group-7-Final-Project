@@ -1300,7 +1300,7 @@ family_summary |>
     col.names = c("Product family", "Seasonal naïve RMSLE",
                   "Prophet RMSLE", "RMSLE reduction (%)",
                   "Seasonal naïve bias (%)", "Prophet bias (%)"),
-    caption = "Forecast accuracy and bias by product family, August 1–15, 2017"
+    caption = "Forecast accuracy and bias by product family, August 1-15, 2017"
   )
 ```
 
@@ -1311,7 +1311,7 @@ family_summary |>
 family_results |>
   mutate(
     lead_day = as.integer(date - as.Date("2017-07-31")),
-    lead_time = if_else(lead_day <= 7, "Days 1–7", "Days 8–15")
+    lead_time = if_else(lead_day <= 7, "Days 1-7", "Days 8-15")
   ) |>
   group_by(lead_time) |>
   summarise(
@@ -1364,7 +1364,7 @@ family_results |>
     x = "Stores where Prophet had lower RMSLE",
     y = NULL,
     title = "Prophet's improvement across stores",
-    subtitle = "Compared with seasonal naïve, August 1–15, 2017"
+    subtitle = "Compared with seasonal naïve, August 1-15, 2017"
   )
 ```
 
