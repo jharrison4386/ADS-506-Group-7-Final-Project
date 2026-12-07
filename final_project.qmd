@@ -15,6 +15,8 @@ library(tidyverse)
 library(fpp3)
 library(slider) #for rolling window functions
 library(gt)
+library(fable.prophet)
+library(tictoc)
 
 knitr::opts_chunk$set(
   fig.width = 6.5,
@@ -854,155 +856,212 @@ train |>
 # Train Test Validation Split
 
 ```{r}
-# Set key to product family in train
-train <- train |>
-  as_tsibble(
-    index = date,
-    key = c(store_nbr, family)
-  )
+# Top 5 product families and top 10 stores by total sales
+top_families <- train |>
+  as_tibble() |>
+  group_by(family) |>
+  summarise(sales = sum(sales), .groups = "drop") |>
+  slice_max(sales, n = 5) |>
+  pull(family)
 
-test <- test |>
-  as_tsibble(
-    index = date,
-    key = c(store_nbr, family)
-  )
+top_stores <- train |>
+  as_tibble() |>
+  group_by(store_nbr) |>
+  summarise(sales = sum(sales), .groups = "drop") |>
+  slice_max(sales, n = 10) |>
+  pull(store_nbr)
 
-# 15 Day Validation Set
-val_15_X <- train |>
-  filter(date < as.Date("2017-08-01")) |>
-  select(-sales, -log_sales)
+# Key by store and product family: one daily series per store x family
+#   log_promo  - log(1 + items on promotion) for that store and family
+#   is_holiday - 1 if that store observes a holiday that day
+#   oil_price  - daily WTI price
+store_daily <- train |>
+  as_tibble() |>
+  filter(family %in% top_families, store_nbr %in% top_stores) |>
+  transmute(
+    store_nbr  = droplevels(as.factor(store_nbr)),
+    family     = droplevels(as.factor(family)),
+    date,
+    sales,
+    log_promo  = log1p(onpromotion),
+    is_holiday,
+    oil_price
+  ) |>
+  # Treat as missing:
+  #   - Dec 25 and Jan 1 (stores closed or nearly closed)
+  #   - any other zero: these are the highest-volume store-family pairs,
+  #     so a zero-sales day is a recording gap, not real demand
+  mutate(
+    imputed = (month(date) == 12 & day(date) == 25) |
+              (month(date) == 1  & day(date) == 1) |
+              sales == 0,
+    sales = if_else(imputed, NA_real_, sales)
+  ) |>
+  # PRODUCE was recorded at a tiny fraction of its real level until
+  # May 2015 (median about 20 vs. about 9,000 afterward) at all 10 stores,
+  # so its series starts June 1, 2015. The other families keep 2013 on.
+  filter(!(family == "PRODUCE" & date < as.Date("2015-06-01"))) |>
+  # fill the missing days by linear interpolation within each series
+  group_by(store_nbr, family) |>
+  arrange(date, .by_group = TRUE) |>
+  mutate(sales = approx(seq_along(sales), sales, seq_along(sales), rule = 2)$y) |>
+  ungroup() |>
+  as_tsibble(index = date, key = c(store_nbr, family))
 
-val_15_y <- train |>
-  filter(date >= as.Date("2017-08-01"),
-         date <= as.Date("2017-08-15")) |>
-  select(date, sales, log_sales)
+# Same regressors for the 16-day test period (test.csv)
+test_store <- test |>
+  as_tibble() |>
+  filter(family %in% top_families, store_nbr %in% top_stores) |>
+  transmute(
+    store_nbr  = factor(store_nbr, levels = levels(store_daily$store_nbr)),
+    family     = factor(family, levels = levels(store_daily$family)),
+    date,
+    log_promo  = log1p(onpromotion),
+    is_holiday,
+    oil_price
+  ) |>
+  as_tsibble(index = date, key = c(store_nbr, family))
 
-# 90 Day Validation Set
-val_90_X <- train |>
-  filter(date < as.Date("2017-05-17")) |>
-  select(-sales, -log_sales)
+# Check the result
+top_families
+top_stores
+n_keys(store_daily)          # 50 series: 10 stores x 5 families
+n_keys(test_store)           # 50
+range(store_daily$date)
+sum(is.na(store_daily))      # should be 0
+has_gaps(store_daily) |> count(.gaps)
 
-val_90_y <- train |>
-  filter(date >= as.Date("2017-05-17"),
-         date <= as.Date("2017-08-15")) |>
-  select(date, sales, log_sales)
+# How many values were filled, by family and year
+store_daily |>
+  as_tibble() |>
+  filter(imputed) |>
+  count(family, year = year(date)) |>
+  pivot_wider(names_from = year, values_from = n, values_fill = 0)
+
+#   15-day window: Aug 1 - Aug 15, 2017
+#   90-day window: May 17 - Aug 15, 2017
+val_15_train <- store_daily |> filter(date <  as.Date("2017-08-01"))
+val_15_test  <- store_daily |> filter(date >= as.Date("2017-08-01"))
+
+val_90_train <- store_daily |> filter(date <  as.Date("2017-05-17"))
+val_90_test  <- store_daily |> filter(date >= as.Date("2017-05-17"))
+
+# days in each window (training days shown for the longest series;
+# PRODUCE series start June 1, 2015, so they have fewer)
+tibble(
+  window      = c("15-day", "90-day"),
+  train_days  = c(n_distinct(val_15_train$date), n_distinct(val_90_train$date)),
+  test_days   = c(n_distinct(val_15_test$date),  n_distinct(val_90_test$date))
+)
+
+# the modeling section only uses store_daily and test_store from here on,
+# so free the 3-million-row raw tables
+rm(train, test)
+invisible(gc())
 ```
+
 
 # Modeling
 
-We model **total daily sales across all stores and product families**. That's the series the time series investigation above was built on. Fitting ETS and ARIMA to each of the 1,782 store × family series separately would take hours and would mostly model noise, since many of those series are mostly zeros. All three models are fit on the log scale, which the EDA showed stabilizes the variance. Because the log transform is written inside each model formula, fable back-transforms the forecasts to the original sales scale automatically.
+We model **daily sales for 50 store × product family series**: the 5 highest-volume product families (GROCERY I, BEVERAGES, PRODUCE, CLEANING, DAIRY) at the 10 highest-volume stores. Together the top 5 families account for about 80% of all sales. Fitting every model to all 1,782 store × family series would take many hours, and many of the smaller series are mostly zeros. fable fits a separate model to every series in the tsibble automatically, so each model specification below produces 50 fitted models.
 
-## Build the modeling series
-
-```{r}
-# Aggregate to one daily series, with regressors for the regression model:
-#   total_promo   - number of items on promotion across all stores
-#   holiday_share - share of stores observing a holiday that day
-#   oil_price     - daily WTI price (same for every row on a date)
-model_daily <- train |>
-  group_by(date) |>
-  summarise(
-    total_sales   = sum(sales),
-    total_promo   = sum(onpromotion),
-    holiday_share = mean(is_holiday),
-    oil_price     = first(oil_price),
-    .groups = "drop"
-  ) |>
-  mutate(
-    # stores are closed on Dec 25 and nearly closed on Jan 1; treat as missing
-    total_sales = if_else(
-      (month(date) == 12 & day(date) == 25) |
-      (month(date) == 1  & day(date) == 1),
-      NA_real_, total_sales
-    )
-  ) |>
-  as_tsibble(index = date)
-
-# Fill the closure days (ETS and ARIMA cannot handle missing values),
-# using the same ARIMA interpolation as the EDA section
-filled <- model_daily |>
-  model(ARIMA(log(total_sales) ~ pdq(d = 1) + PDQ(0, 0, 0))) |>
-  interpolate(model_daily) |>
-  as_tibble() |>
-  select(date, total_sales)
-
-model_daily <- model_daily |>
-  select(-total_sales) |>
-  left_join(filled, by = "date") |>
-  relocate(total_sales, .after = date)
-
-# Same regressors for the 16-day test period (test.csv)
-test_daily <- test |>
-  group_by(date) |>
-  summarise(
-    total_promo   = sum(onpromotion),
-    holiday_share = mean(is_holiday),
-    oil_price     = first(oil_price),
-    .groups = "drop"
-  ) |>
-  as_tsibble(index = date)
-
-sum(is.na(model_daily$total_sales))
-```
+All models are fit to `log(sales)`, which the EDA showed stabilizes the variance. Because the log transform is written inside each model formula, fable back-transforms the forecasts to the original sales scale automatically. Zero-sales days were treated as recording gaps and interpolated (see the validation split section), so every value is positive and `log()` is safe.
 
 ## Model specifications
 
 ```{r}
-# Fit all models to a training tsibble
+# Fit all models; fable fits each one separately to every store x family series
 fit_models <- function(data) {
   data |>
     model(
       # Benchmark: same weekday last week
-      snaive = SNAIVE(log(total_sales) ~ lag("week")),
+      snaive = SNAIVE(log(sales) ~ lag("week")),
 
       # Regression: trend, day-of-week dummies, annual Fourier terms,
-      # holidays, promotions, and oil price
+      # store holidays, promotions, and oil price
       regression = TSLM(
-        log(total_sales) ~ trend() +
+        log(sales) ~ trend() +
           season(period = "week") +
           fourier(period = "year", K = 6) +
-          holiday_share +
-          log1p(total_promo) +
-          oil_price
+          is_holiday + log_promo + oil_price
       ),
 
       # ETS: error and trend chosen by AICc, additive weekly seasonality
-      ets = ETS(log(total_sales) ~ season("A", period = 7)),
+      ets = ETS(log(sales) ~ season("A", period = 7)),
 
       # ARIMA: orders chosen automatically, weekly seasonal period
-      arima = ARIMA(log(total_sales) ~ PDQ(period = 7))
+      arima = ARIMA(log(sales) ~ PDQ(period = 7)),
+
+      # Prophet: weekly and yearly seasonality plus holiday and promotion
+      # regressors (set explicitly; the defaults add terms that don't fit daily data)
+      prophet = prophet(
+        log(sales) ~ season(period = 7) + season(period = 365.25) +
+          xreg(is_holiday, log_promo)
+      ),
+
+      # NNETAR: lagged values, including the same day one week earlier
+      nnetar = NNETAR(log(sales) ~ AR(P = 1, period = 7))
     )
 }
 
 # RMSLE: root mean squared log error, a scale-free error that penalizes
 # under- and over-forecasting by the same percentage equally
 rmsle <- function(actual, predicted) {
-  sqrt(mean((log1p(predicted) - log1p(actual))^2))
+  sqrt(mean((log1p(pmax(predicted, 0)) - log1p(actual))^2))
 }
 
-# Fit on data before `start`, forecast `start`..`end`, and score
-evaluate_window <- function(start, end) {
-  train_part <- model_daily |> filter(date < as.Date(start))
-  holdout    <- model_daily |> filter(date >= as.Date(start), date <= as.Date(end))
+# Fit on a training set, forecast the validation set, and score
+evaluate_window <- function(train_data, test_data) {
+  fits <- fit_models(train_data)
 
-  fits <- fit_models(train_part)
-  fc   <- forecast(fits, new_data = holdout)
+  # times = 0 skips simulated sample paths. NNETAR otherwise simulates
+  # 5,000 paths per series (about 100 seconds each); with 0 it returns
+  # point forecasts in a fraction of a second. We only score point forecasts.
+  fc <- forecast(fits, new_data = test_data, times = 0)
 
-  scores <- fc |>
+  # actual vs. forecast for every series, date, and model
+  results <- fc |>
     as_tibble() |>
-    select(.model, date, .mean) |>
-    left_join(holdout |> as_tibble() |> select(date, total_sales), by = "date") |>
-    group_by(.model) |>
-    summarise(
-      RMSE  = sqrt(mean((total_sales - .mean)^2)),
-      MAE   = mean(abs(total_sales - .mean)),
-      MAPE  = mean(abs((total_sales - .mean) / total_sales)) * 100,
-      RMSLE = rmsle(total_sales, .mean),
-      .groups = "drop"
-    ) |>
-    arrange(RMSLE)
+    select(store_nbr, family, .model, date, .mean) |>
+    left_join(
+      test_data |> as_tibble() |> select(store_nbr, family, date, sales),
+      by = c("store_nbr", "family", "date")
+    )
 
-  list(fits = fits, fc = fc, scores = scores, train_part = train_part)
+  # accuracy per series (MASE compares each model to a seasonal naive scale)
+  by_series <- results |>
+    group_by(.model, store_nbr, family) |>
+    summarise(RMSLE = rmsle(sales, .mean), .groups = "drop") |>
+    left_join(
+      accuracy(fc, store_daily) |> select(.model, store_nbr, family, MASE),
+      by = c(".model", "store_nbr", "family")
+    )
+
+  # overall summary across all 50 series
+  overall <- results |>
+    group_by(.model) |>
+    summarise(RMSLE_all = rmsle(sales, .mean), .groups = "drop") |>
+    left_join(
+      by_series |>
+        group_by(.model) |>
+        summarise(mean_MASE   = mean(MASE, na.rm = TRUE),
+                  median_MASE = median(MASE, na.rm = TRUE), .groups = "drop"),
+      by = ".model"
+    ) |>
+    left_join(
+      by_series |>
+        group_by(store_nbr, family) |>
+        slice_min(RMSLE, n = 1, with_ties = FALSE) |>
+        ungroup() |>
+        count(.model, name = "series_won"),
+      by = ".model"
+    ) |>
+    mutate(series_won = replace_na(series_won, 0L)) |>
+    arrange(RMSLE_all)
+
+  # return only the scored results; the fitted models are large and
+  # aren't needed after scoring (keeping them can exhaust memory)
+  list(results = results, by_series = by_series, overall = overall)
 }
 ```
 
@@ -1011,104 +1070,301 @@ The seasonal naive model is a benchmark. A model is only worth using if it beats
 ## 15-day validation (Aug 1 – Aug 15, 2017)
 
 ```{r}
-val_15 <- evaluate_window("2017-08-01", "2017-08-15")
+#| cache: true
+tic("15-day validation")
+progressr::with_progress(
+  val_15 <- evaluate_window(val_15_train, val_15_test)
+)
+toc()
 
-val_15$scores |>
-  knitr::kable(digits = 3, caption = "15-Day Validation Accuracy (Total Daily Sales)")
+val_15$overall |>
+  knitr::kable(digits = 3,
+               caption = "15-Day Validation Accuracy across 50 Store x Family Series")
 ```
 
 ```{r}
-val_15$fc |>
-  autoplot(
-    val_15$train_part |> filter(date >= as.Date("2017-06-01")),
-    level = NULL
-  ) +
-  autolayer(
-    model_daily |> filter(date >= as.Date("2017-08-01"), date <= as.Date("2017-08-15")),
-    total_sales, colour = "black", linetype = "dashed"
-  ) +
-  labs(title = "15-Day Validation Forecasts (dashed = actual)",
-       x = "Date", y = "Total Sales", colour = "Model")
+#| fig-height: 5
+# Forecasts vs. actual for one store, all five families
+# (50 series x 6 models is too many lines for one plot)
+plot_store <- "44"   # change to any store in top_stores
+
+history <- val_15_train |>
+  as_tibble() |>
+  filter(store_nbr == plot_store, date >= as.Date("2017-07-01"))
+
+val_15$results |>
+  filter(store_nbr == plot_store) |>
+  ggplot(aes(date, .mean, colour = .model)) +
+  geom_line(data = history, aes(date, sales), colour = "grey50",
+            inherit.aes = FALSE) +
+  geom_line() +
+  geom_line(aes(y = sales), colour = "black", linetype = "dashed") +
+  facet_wrap(~family, scales = "free_y", ncol = 2) +
+  labs(title = paste0("15-Day Validation Forecasts, Store ", plot_store,
+                      " (grey = history, dashed = actual)"),
+       x = "Date", y = "Sales", colour = "Model")
 ```
 
 ## 90-day validation (May 17 – Aug 15, 2017)
 
 ```{r}
-val_90 <- evaluate_window("2017-05-17", "2017-08-15")
+#| cache: true
+tic("90-day validation")
+progressr::with_progress(
+  val_90 <- evaluate_window(val_90_train, val_90_test)
+)
+toc()
 
-val_90$scores |>
-  knitr::kable(digits = 3, caption = "90-Day Validation Accuracy (Total Daily Sales)")
+val_90$overall |>
+  knitr::kable(digits = 3,
+               caption = "90-Day Validation Accuracy across 50 Store x Family Series")
 ```
 
 ```{r}
-val_90$fc |>
-  autoplot(
-    val_90$train_part |> filter(date >= as.Date("2017-02-01")),
-    level = NULL
-  ) +
-  autolayer(
-    model_daily |> filter(date >= as.Date("2017-05-17")),
-    total_sales, colour = "black", linetype = "dashed"
-  ) +
-  labs(title = "90-Day Validation Forecasts (dashed = actual)",
-       x = "Date", y = "Total Sales", colour = "Model")
+#| fig-height: 5
+history_90 <- val_90_train |>
+  as_tibble() |>
+  filter(store_nbr == plot_store, date >= as.Date("2017-03-01"))
+
+val_90$results |>
+  filter(store_nbr == plot_store) |>
+  ggplot(aes(date, .mean, colour = .model)) +
+  geom_line(data = history_90, aes(date, sales), colour = "grey50",
+            inherit.aes = FALSE) +
+  geom_line(alpha = 0.7) +
+  geom_line(aes(y = sales), colour = "black", linetype = "dashed") +
+  facet_wrap(~family, scales = "free_y", ncol = 2) +
+  labs(title = paste0("90-Day Validation Forecasts, Store ", plot_store,
+                      " (grey = history, dashed = actual)"),
+       x = "Date", y = "Sales", colour = "Model")
 ```
 
 ## Model details and residual diagnostics
 
-These are fit on the full training history.
+These models are refit on all of the training data (January 2013 – August 15, 2017; PRODUCE series start June 1, 2015) and are used for the test-period forecasts below.
 
 ```{r}
-full_fits <- fit_models(model_daily)
-
-# Which ETS and ARIMA models were selected
-full_fits |> select(ets) |> report()
-full_fits |> select(arima) |> report()
+#| cache: true
+# Refit all models on the full training data (Jan 2013 - Aug 15, 2017)
+tic("Full fit")
+progressr::with_progress(
+  full_fits <- fit_models(store_daily) 
+)
+toc()
 ```
 
 ```{r}
-# Regression coefficients (excluding the Fourier terms)
+# ETS: how many series chose each form
 full_fits |>
-  select(regression) |>
-  tidy() |>
-  filter(!str_detect(term, "fourier")) |>
-  select(term, estimate, std.error, p.value) |>
-  knitr::kable(digits = 4, caption = "Regression Coefficients (log scale)")
+  as_tibble() |>
+  transmute(ets = format(ets)) |>
+  count(ets, sort = TRUE, name = "series") |>
+  knitr::kable(caption = "Selected ETS forms (number of series)")
+
+# ARIMA: summarize the selected orders across series
+arima_specs <- full_fits |>
+  as_tibble() |>
+  transmute(store_nbr, family, arima = format(arima))
+
+arima_specs |>
+  summarise(
+    series                 = n(),
+    seasonal_difference    = sum(str_detect(arima, "\\(\\d,1,\\d\\)\\[7\\]")),
+    nonseasonal_difference = sum(str_detect(arima, "^<ARIMA\\(\\d,1,\\d\\)")),
+    with_drift             = sum(str_detect(arima, "drift")),
+    distinct_forms         = n_distinct(arima)
+  ) |>
+  knitr::kable(caption = "Selected ARIMA models: how many series use each feature")
 ```
 
 ```{r}
-# Ljung-Box test for remaining autocorrelation in the residuals
+# Regressor effects summarized across all 50 regressions
+full_fits |>
+  select(store_nbr, family, regression) |>
+  tidy() |>
+  filter(term %in% c("is_holiday", "log_promo", "oil_price")) |>
+  group_by(term) |>
+  summarise(
+    median_estimate  = median(estimate),
+    share_positive   = mean(estimate > 0),
+    share_p_below_05 = mean(p.value < 0.05),
+    .groups = "drop"
+  ) |>
+  knitr::kable(digits = 3,
+               caption = "Regression coefficients across 50 series (log scale)")
+```
+
+```{r}
+# Ljung-Box test: share of series whose residuals still look autocorrelated
 full_fits |>
   select(-snaive) |>
   augment() |>
-  features(.innov, ljung_box, lag = 14)
+  features(.innov, ljung_box, lag = 14) |>
+  group_by(.model) |>
+  summarise(share_autocorrelated = mean(lb_pvalue < 0.05)) |>
+  arrange(share_autocorrelated) |>
+  knitr::kable(digits = 2,
+               caption = "Share of series failing the Ljung-Box test (p < 0.05)")
 ```
 
 ```{r}
-full_fits |> select(regression) |> gg_tsresiduals() + labs(title = "Regression Residuals")
-full_fits |> select(ets) |> gg_tsresiduals() + labs(title = "ETS Residuals")
-full_fits |> select(arima) |> gg_tsresiduals() + labs(title = "ARIMA Residuals")
+#| fig-height: 4
+# Residual diagnostics for one example series
+# (gg_tsresiduals() works on one model and one series at a time)
+resid_store  <- "44"
+resid_family <- "GROCERY I"
+
+one_series <- full_fits |>
+  filter(store_nbr == resid_store, family == resid_family)
+
+one_series |> select(prophet) |> gg_tsresiduals() +
+  labs(title = paste("Prophet residuals, store", resid_store, resid_family))
+one_series |> select(arima) |> gg_tsresiduals() +
+  labs(title = paste("ARIMA residuals, store", resid_store, resid_family))
 ```
 
 ## Forecast the test period (Aug 16 – Aug 31, 2017)
 
 ```{r}
+#| fig-height: 5
+# Forecast the 16-day test period with every model except the benchmark
 test_fc <- full_fits |>
   select(-snaive) |>
-  forecast(new_data = test_daily)
+  forecast(new_data = test_store, times = 0)
+
+# Forecasts for one store, all five families, after the last month of history
+history_test <- store_daily |>
+  as_tibble() |>
+  filter(store_nbr == plot_store, date >= as.Date("2017-07-15"))
 
 test_fc |>
-  autoplot(model_daily |> filter(date >= as.Date("2017-06-01")), level = 80) +
-  facet_wrap(~.model, ncol = 1) +
-  theme(legend.position = "none") +
-  labs(title = "Total Sales Forecasts for the Test Period (80% intervals)",
-       x = "Date", y = "Total Sales")
+  as_tibble() |>
+  filter(store_nbr == plot_store) |>
+  ggplot(aes(date, .mean, colour = .model)) +
+  geom_line(data = history_test, aes(date, sales), colour = "grey50",
+            inherit.aes = FALSE) +
+  geom_line() +
+  facet_wrap(~family, scales = "free_y", ncol = 2) +
+  labs(title = paste0("Test-Period Forecasts, Store ", plot_store,
+                      " (grey = history)"),
+       x = "Date", y = "Sales", colour = "Model")
 ```
 
 ```{r}
+# Total forecast sales per day across all 50 series, by model
 test_fc |>
   as_tibble() |>
-  select(date, .model, .mean) |>
-  pivot_wider(names_from = .model, values_from = .mean) |>
-  knitr::kable(digits = 0, caption = "Forecast Total Daily Sales, Aug 16-31, 2017")
+  group_by(date, .model) |>
+  summarise(total = sum(.mean), .groups = "drop") |>
+  pivot_wider(names_from = .model, values_from = total) |>
+  knitr::kable(digits = 0, format.args = list(big.mark = ","),
+               caption = "Forecast Total Daily Sales across 50 Series, Aug 16-31, 2017")
 ```
+
+## Forecast accuracy and bias by product family
+
+```{r}
+# Compare both models on the same observed store-days
+observed_days <- store_daily |>
+  as_tibble() |>
+  filter(!imputed) |>
+  select(store_nbr, family, date)
+
+family_results <- val_15$results |>
+  filter(.model %in% c("prophet", "snaive")) |>
+  semi_join(observed_days, by = c("store_nbr", "family", "date")) |>
+  select(store_nbr, family, date, sales, .model, .mean) |>
+  pivot_wider(names_from = .model, values_from = .mean) |>
+  filter(is.finite(sales), is.finite(prophet), is.finite(snaive))
+
+# Positive bias means total forecast sales exceeded recorded sales
+family_summary <- family_results |>
+  group_by(family) |>
+  summarise(
+    snaive_rmsle = rmsle(sales, snaive),
+    prophet_rmsle = rmsle(sales, prophet),
+    snaive_bias_pct = 100 * sum(snaive - sales) / sum(sales),
+    prophet_bias_pct = 100 * sum(prophet - sales) / sum(sales),
+    .groups = "drop"
+  ) |>
+  mutate(
+    rmsle_reduction_pct = 100 * (1 - prophet_rmsle / snaive_rmsle)
+  ) |>
+  arrange(desc(rmsle_reduction_pct))
+
+family_summary |>
+  select(family, snaive_rmsle, prophet_rmsle, rmsle_reduction_pct,
+         snaive_bias_pct, prophet_bias_pct) |>
+  knitr::kable(
+    digits = 3,
+    col.names = c("Product family", "Seasonal naïve RMSLE",
+                  "Prophet RMSLE", "RMSLE reduction (%)",
+                  "Seasonal naïve bias (%)", "Prophet bias (%)"),
+    caption = "Forecast accuracy and bias by product family, August 1–15, 2017"
+  )
+```
+
+## Forecast accuracy by lead time
+
+```{r}
+# Compare the first week with the remaining days of the same forecast
+family_results |>
+  mutate(
+    lead_day = as.integer(date - as.Date("2017-07-31")),
+    lead_time = if_else(lead_day <= 7, "Days 1–7", "Days 8–15")
+  ) |>
+  group_by(lead_time) |>
+  summarise(
+    store_days = n(),
+    snaive_rmsle = rmsle(sales, snaive),
+    prophet_rmsle = rmsle(sales, prophet),
+    .groups = "drop"
+  ) |>
+  mutate(
+    rmsle_reduction_pct = 100 * (1 - prophet_rmsle / snaive_rmsle)
+  ) |>
+  knitr::kable(
+    digits = 3,
+    col.names = c("Forecast lead time", "Store-days",
+                  "Seasonal naïve RMSLE", "Prophet RMSLE",
+                  "RMSLE reduction (%)"),
+    caption = "Forecast accuracy in the first week and later days of validation"
+  )
+```
+
+## How many stores benefited from Prophet?
+
+```{r}
+# Count stores where Prophet had lower RMSLE for each product family
+family_results |>
+  group_by(family, store_nbr) |>
+  summarise(
+    prophet_rmsle = rmsle(sales, prophet),
+    snaive_rmsle = rmsle(sales, snaive),
+    .groups = "drop"
+  ) |>
+  group_by(family) |>
+  summarise(
+    stores_improved = sum(prophet_rmsle < snaive_rmsle),
+    stores_evaluated = n(),
+    .groups = "drop"
+  ) |>
+  ggplot(aes(x = stores_improved,
+             y = reorder(family, stores_improved))) +
+  geom_col(fill = "steelblue", width = 0.65) +
+  geom_text(
+    aes(label = paste0(stores_improved, "/", stores_evaluated)),
+    hjust = -0.2
+  ) +
+  scale_x_continuous(
+    breaks = scales::breaks_width(1),
+    expand = expansion(mult = c(0, 0.2))
+  ) +
+  labs(
+    x = "Stores where Prophet had lower RMSLE",
+    y = NULL,
+    title = "Prophet's improvement across stores",
+    subtitle = "Compared with seasonal naïve, August 1–15, 2017"
+  )
+```
+
